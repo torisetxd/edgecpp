@@ -12,11 +12,15 @@ operations. No Python runtime or model server required.
 ## Build on Linux
 
 ```sh
+git clone https://github.com/torisetxd/edgecpp.git
+cd edgecpp
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 6
 ```
 
-CPU is the default. For NVIDIA GPUs, add `-DEDGE_CUDA=ON` to the first command.
+CPU is the default. For NVIDIA GPUs, add `-DEDGE_CUDA=ON` to the configure command.
+To install just the CLI, run `cmake --install build --prefix "$HOME/.local" --component cli`
+and make sure `~/.local/bin` is on `PATH`.
 
 ## Transcribe audio
 
