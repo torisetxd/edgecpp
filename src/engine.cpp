@@ -29,17 +29,30 @@ size_t chunk_size(const float *pcm, size_t remaining) {
     return cut;
 }
 
+std::string backend_name(detail::Runtime &rt) {
+    std::string name = ggml_backend_name(rt.backend);
+    if (rt.decoder != rt.backend) name += "+CPU";
+    return name;
+}
+
 Transcript run(detail::Runtime &rt, const float *pcm, size_t samples,
                const std::string &language, const std::string &style) {
     Transcript result;
-    result.backend = ggml_backend_name(rt.backend);
-    if (rt.decoder != rt.backend) result.backend += "+CPU";
+    result.backend = backend_name(rt);
     int eos;
     auto prefix = detail::prompt(rt, language, style, eos);
     while (samples) {
         auto n = chunk_size(pcm, samples);
+        rt.check_cancel();
+        using Clock = std::chrono::steady_clock;
+        using Ms = std::chrono::duration<double, std::milli>;
+        auto start = Clock::now();
         detail::features(rt, pcm, n, rt.mel);
-        auto piece = detail::text(rt, detail::decode(rt, rt.mel.data(), n / 160, prefix, eos));
+        auto ready = Clock::now();
+        result.mel_ms += Ms(ready - start).count();
+        double before = result.encode_ms;
+        auto piece = detail::text(rt, detail::decode(rt, rt.mel.data(), n / 160, prefix, eos, result));
+        result.decode_ms += Ms(Clock::now() - ready).count() - (result.encode_ms - before);
         if (!result.text.empty() && !piece.empty() && language != "ja" && language != "zh")
             result.text += ' ';
         result.text += piece;
@@ -99,6 +112,41 @@ struct Engine::State {
         }
     }
 
+    void finish(bool loading) {
+        if (options.persistent) return;
+        if (options.keep_alive.count()) {
+            deadline = Clock::now() + options.keep_alive;
+            changed.notify_one();
+        } else if (!loading) runtime.reset();
+    }
+
+    template<class Action>
+    Transcript execute(bool loading, Action action) {
+        std::lock_guard lock(mutex);
+        bool gpu = runtime ? runtime->gpu : options.use_gpu;
+        std::string reason = backend_note;
+        for (;;) {
+            try {
+                if (!runtime)
+                    runtime = std::make_unique<detail::Runtime>(path, options.threads, gpu,
+                                                               options.gpu_headroom, options.cancel);
+                runtime->check_cancel();
+                auto result = action(*runtime);
+                result.fallback_reason = std::move(reason);
+                finish(loading);
+                return result;
+            } catch (const detail::Cancelled &) {
+                finish(false);
+                throw;
+            } catch (const std::exception &e) {
+                runtime.reset();
+                if (!gpu) throw;
+                reason = e.what();
+                gpu = false;
+            }
+        }
+    }
+
     ~State() {
         if (timer.joinable()) {
             {
@@ -114,6 +162,14 @@ struct Engine::State {
 Engine::Engine(std::string path, Options options)
     : state(std::make_unique<State>(std::move(path), options)) {}
 Engine::~Engine() = default;
+
+std::string Engine::load() {
+    return state->execute(true, [](detail::Runtime &rt) {
+        Transcript result;
+        result.backend = backend_name(rt);
+        return result;
+    }).backend;
+}
 
 void Engine::prefetch() const {
     detail::prefetch_file(state->path);
@@ -131,31 +187,8 @@ Transcript Engine::transcribe(const float *pcm, size_t samples, const std::strin
     if (!std::all_of(pcm, pcm + samples, [](float x) { return std::isfinite(x); }))
         throw std::invalid_argument("Audio contains non-finite samples");
 
-    auto &s = *state;
-    std::lock_guard lock(s.mutex);
-    const auto &opt = s.options;
-    bool gpu = s.runtime ? s.runtime->gpu : opt.use_gpu;
-    std::string reason = s.backend_note;
-    for (;;) {
-        try {
-            if (!s.runtime)
-                s.runtime = std::make_unique<detail::Runtime>(s.path, opt.threads, gpu, opt.gpu_headroom);
-            Transcript result = run(*s.runtime, pcm, samples, language, style);
-            result.fallback_reason = std::move(reason);
-            if (!opt.persistent) {
-                if (!opt.keep_alive.count()) s.runtime.reset();
-                else {
-                    s.deadline = State::Clock::now() + opt.keep_alive;
-                    s.changed.notify_one();
-                }
-            }
-            return result;
-        } catch (const std::exception &e) {
-            s.runtime.reset();
-            if (!gpu) throw;
-            reason = e.what();
-            gpu = false;
-        }
-    }
+    return state->execute(false, [&](detail::Runtime &rt) {
+        return run(rt, pcm, samples, language, style);
+    });
 }
 }

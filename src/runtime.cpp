@@ -120,8 +120,10 @@ struct Runtime::Storage {
 
 Runtime::~Runtime() = default;
 
-Runtime::Runtime(const std::string &path, int threads, bool accelerate, size_t reserve)
-    : storage(std::make_unique<Storage>(path)), gpu(accelerate) {
+Runtime::Runtime(const std::string &path, int threads, bool accelerate, size_t reserve,
+                 const std::atomic<bool> *stop)
+    : storage(std::make_unique<Storage>(path)), gpu(accelerate), cancel(stop) {
+    check_cancel();
     auto &s = *storage;
     auto &file = s.file;
     ggml_context *ctx = nullptr;
@@ -151,7 +153,12 @@ Runtime::Runtime(const std::string &path, int threads, bool accelerate, size_t r
         if (!s.cpu_scratch) throw std::bad_alloc();
     }
 #endif
-    if (!gpu || s.cpu) ggml_backend_cpu_set_n_threads(decoder, threads);
+    if (!gpu || s.cpu) {
+        ggml_backend_cpu_set_n_threads(decoder, threads);
+        if (cancel) ggml_backend_cpu_set_abort_callback(decoder, [](void *user) {
+            return static_cast<Runtime *>(user)->cancel->load(std::memory_order_relaxed);
+        }, this);
+    }
 
     s.host.reset(ggml_backend_cpu_buffer_from_ptr(file.data, file.size));
     if (!s.host) throw std::bad_alloc();
@@ -195,6 +202,7 @@ Runtime::Runtime(const std::string &path, int threads, bool accelerate, size_t r
         size_t released = 0;
         const size_t page = sysconf(_SC_PAGESIZE);
         for (auto [t, ptr] : upload) {
+            check_cancel();
             ggml_backend_tensor_set(t, ptr, 0, ggml_nbytes(t));
             size_t end = static_cast<const char *>(ptr) - file.data + ggml_nbytes(t);
             end -= end % page;
@@ -243,7 +251,10 @@ void Runtime::allocate(ggml_cgraph *graph, bool decoding) {
 }
 
 void Runtime::compute(ggml_cgraph *graph, bool decoding) {
-    if (ggml_backend_graph_compute(decoding ? decoder : backend, graph) != GGML_STATUS_SUCCESS)
+    check_cancel();
+    auto status = ggml_backend_graph_compute(decoding ? decoder : backend, graph);
+    check_cancel();
+    if (status != GGML_STATUS_SUCCESS)
         throw std::runtime_error("Inference failed");
 }
 }

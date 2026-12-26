@@ -70,7 +70,7 @@ struct Step {
 } // namespace
 
 std::vector<int32_t> decode(Runtime &rt, const float *mel, int valid,
-                            const std::vector<int32_t> &prompt, int eos) {
+                            const std::vector<int32_t> &prompt, int eos, Transcript &metrics) {
     if (!mel || valid <= 0 || prompt.empty() || prompt.size() >= limit || eos < 0 || eos >= vocab)
         throw std::runtime_error("Invalid decoder inputs");
     for (int32_t id : prompt)
@@ -109,7 +109,11 @@ std::vector<int32_t> decode(Runtime &rt, const float *mel, int valid,
 
     ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(cache.get(), rt.decoder));
     if (!buffer) throw std::runtime_error("Cannot allocate decoder cache");
+    rt.check_cancel();
+    auto start = std::chrono::steady_clock::now();
     encode(rt, mel, valid, audio);
+    metrics.encode_ms += std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
 
     std::vector<int32_t> result;
     result.reserve(limit - prompt.size());
@@ -154,11 +158,12 @@ std::vector<int32_t> decode(Runtime &rt, const float *mel, int valid,
         rt.compute(graph, true);
         int32_t token;
         ggml_backend_tensor_get(next, &token, 0, sizeof(token));
-        if (token == eos) break;
+        if (token == eos) return result;
         result.push_back(token);
         past += count;
         count = 1;
     }
+    metrics.truncated = true;
     return result;
 }
 

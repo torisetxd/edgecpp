@@ -140,6 +140,15 @@ Construct `edge::Engine` with a file path and optional `edge::Options`, then cal
 (at least 320 samples). The caller retains the input until return. The result carries
 `text`, the actual `backend` and any `fallback_reason`. Errors throw standard exceptions.
 
+`Engine::load()` optionally initializes the model ahead of a request and returns its
+backend name. It honors the idle timer; without a timer the explicitly loaded model
+stays available until inference, `unload()` or destruction. Set `Options::cancel` to
+a caller-owned `std::atomic<bool>` that outlives the engine for cooperative abort.
+Set the flag to cancel, then clear it before the next request. Cancellation throws
+a runtime error without retrying on another backend. CPU execution checks within
+graphs; accelerators check between graphs. `Transcript` includes `mel_ms`,
+`encode_ms`, `decode_ms` and `truncated` (sequence limit reached).
+
 One engine serializes requests. Loading is lazy. By default weights, scratch and backend
 objects are released before return. Set `keep_alive` to a positive millisecond interval
 for automatic idle eviction, or `persistent = true` until `unload()` or destruction.

@@ -1,4 +1,5 @@
 #pragma once
+#include "edgecpp.hpp"
 #include <ggml.h>
 #include <ggml-backend.h>
 #include <gguf.h>
@@ -9,6 +10,10 @@
 #include <vector>
 
 namespace edge::detail {
+struct Cancelled : std::runtime_error {
+    Cancelled() : std::runtime_error("Transcription cancelled") {}
+};
+
 struct Runtime {
     struct Storage;
     std::unique_ptr<Storage> storage;
@@ -17,8 +22,12 @@ struct Runtime {
     ggml_backend_t decoder = nullptr;
     gguf_context *meta = nullptr;
     std::vector<float> mel;
+    const std::atomic<bool> *cancel;
+    void check_cancel() const {
+        if (cancel && cancel->load(std::memory_order_relaxed)) throw Cancelled();
+    }
 
-    Runtime(const std::string &path, int threads, bool accelerate, size_t reserve);
+    Runtime(const std::string &path, int threads, bool accelerate, size_t reserve, const std::atomic<bool> *cancel);
     ~Runtime();
     ggml_tensor *weight(const std::string &name, std::initializer_list<int64_t> shape);
     ggml_context *begin();
@@ -31,5 +40,5 @@ void features(Runtime &, const float *, size_t, std::vector<float> &);
 std::vector<int32_t> prompt(Runtime &, const std::string &, const std::string &, int &);
 std::string text(Runtime &, const std::vector<int32_t> &);
 void encode(Runtime &, const float *, int, ggml_tensor *);
-std::vector<int32_t> decode(Runtime &, const float *, int, const std::vector<int32_t> &, int);
+std::vector<int32_t> decode(Runtime &, const float *, int, const std::vector<int32_t> &, int, Transcript &);
 }
