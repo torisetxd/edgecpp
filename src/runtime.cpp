@@ -102,11 +102,15 @@ Runtime::Runtime(const std::string &path, int threads, bool accelerate, size_t r
     const auto base = gguf_get_data_offset(meta);
     if (base > file.size) throw std::runtime_error("Missing weights");
     std::vector<std::pair<ggml_tensor *, const void *>> upload;
+    const auto tensors = gguf_get_n_tensors(meta);
+    s.index.reserve(tensors);
+    size_t hot_end = 0;
+    int64_t id = 0;
     for (auto *t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
         const std::string name = t->name;
-        auto id = gguf_find_tensor(meta, t->name);
-        if (id < 0 || !s.index.emplace(name, t).second) throw std::runtime_error("Invalid tensor name");
-        const auto offset = gguf_get_tensor_offset(meta, id);
+        if (id >= tensors || name != gguf_get_tensor_name(meta, id) || !s.index.emplace(name, t).second)
+            throw std::runtime_error("Invalid tensor name");
+        const auto offset = gguf_get_tensor_offset(meta, id++);
         if (offset > file.size - base || ggml_nbytes(t) > file.size - base - offset)
             throw std::runtime_error("Truncated tensor: " + name);
         const bool matrix = ggml_n_dims(t) == 2;
@@ -114,12 +118,20 @@ Runtime::Runtime(const std::string &path, int threads, bool accelerate, size_t r
             t->type == GGML_TYPE_Q5_K || t->type == GGML_TYPE_Q6_K || t->type == GGML_TYPE_Q8_0)))
             throw std::runtime_error("Unsupported tensor type: " + name);
         auto *ptr = file.data + base + offset;
-        if (gpu && name.rfind("frontend.", 0) != 0 && name.rfind("ts.", 0) != 0)
+        const bool compute_weight = name.rfind("frontend.", 0) != 0 && name.rfind("ts.", 0) != 0;
+        if (compute_weight) hot_end = base + offset + ggml_nbytes(t);
+        if (gpu && compute_weight)
             upload.emplace_back(t, ptr);
         else if (ggml_backend_tensor_alloc(s.host.get(), t, ptr) != GGML_STATUS_SUCCESS)
             throw std::runtime_error("Cannot bind tensor: " + name);
     }
-    if (gpu) {
+    if (!gpu) {
+#ifdef MADV_POPULATE_READ
+        // Avoid faulting each matrix into the page table from several workers at once.
+        if (madvise(file.data, hot_end, MADV_POPULATE_READ) != 0)
+#endif
+            madvise(file.data, hot_end, MADV_WILLNEED);
+    } else {
         s.uploaded.reset(ggml_backend_alloc_ctx_tensors(ctx, backend));
         if (!s.uploaded) throw std::runtime_error("GPU weight allocation failed");
         ggml_backend_buffer_set_usage(s.uploaded.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
