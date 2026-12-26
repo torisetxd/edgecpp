@@ -138,7 +138,7 @@ int main(int argc, char **argv) try {
     if (stats) {
         if (options.keep_alive.count() && !options.persistent)
             std::this_thread::sleep_for(options.keep_alive + std::chrono::milliseconds(50));
-        else engine.unload();
+        engine.unload();
         std::cerr << "idle";
         memory();
     }
