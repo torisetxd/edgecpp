@@ -1,5 +1,6 @@
 #include "runtime.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <numeric>
 
@@ -34,6 +35,24 @@ struct Encoder {
     }
 
     Tensor subsample(Tensor mel, int valid) {
+        // Three stride-two 3x3 layers see seven mel frames either side.
+        // Overlap by one output row so each tile keeps exact boundary context.
+        constexpr int tile = 48;
+        int rows = (valid + 7) / 8;
+        Tensor result = nullptr;
+        for (int start = 0; start < rows; start += tile) {
+            int left = start ? start - 1 : 0;
+            int count = std::min(tile, rows - start);
+            int length = std::min(valid - left * 8, (start + count + 1 - left) * 8);
+            Tensor slice = ggml_view_2d(ctx, mel, length, 128, mel->nb[1], left * 8 * mel->nb[0]);
+            Tensor part = subsample_tile(slice, length);
+            part = ggml_view_2d(ctx, part, 768, count, part->nb[1], (start - left) * part->nb[1]);
+            result = result ? ggml_concat(ctx, result, part, 1) : part;
+        }
+        return result;
+    }
+
+    Tensor subsample_tile(Tensor mel, int valid) {
         const std::string prefix = "enc.pre_encode.conv.";
         auto biased = [&](Tensor x, const std::string &layer) {
             Tensor b = param(prefix + layer + ".bias", {256});
@@ -44,7 +63,6 @@ struct Encoder {
         Tensor kernel = param(prefix + "0.weight", {3, 3, 1, 256});
         Tensor patches = ggml_im2col(ctx, kernel, image, 2, 2, 1, 1, 1, 1, true, GGML_TYPE_F32);
 
-        // Keep the extra mel frame as context, but drop its output before the next convolution.
         int time = (valid + 1) / 2;
         patches = ggml_view_2d(ctx, patches, 9, 64 * time, patches->nb[1], 0);
         Tensor x = ggml_mul_mat(ctx, patches, ggml_reshape_2d(ctx, kernel, 9, 256));

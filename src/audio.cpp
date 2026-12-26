@@ -1,5 +1,6 @@
 #include "runtime.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <numeric>
@@ -79,23 +80,16 @@ void features(Runtime &rt, const float *pcm, size_t count, std::vector<float> &m
     auto *fb = rt.weight("frontend.mel_filterbank", {257, 128});
     if (win->type != GGML_TYPE_F32 || fb->type != GGML_TYPE_F32)
         throw std::runtime_error("Nano frontend requires F32 weights");
-    float window[400];
-    std::vector<float> bank(257 * 128);
-    ggml_backend_tensor_get(win, window, 0, sizeof(window));
-    ggml_backend_tensor_get(fb, bank.data(), 0, bank.size() * sizeof(float));
+    auto window = static_cast<const float *>(win->data);
+    auto bank = static_cast<const float *>(fb->data);
 
     const size_t valid = count / 160;
     mel.assign(128 * (valid + 1), 0);
     if (valid < 2) return;
 
-    std::vector<double> padded(count + 400);
-    padded[200] = pcm[0];
-    for (size_t i = 1; i < count; ++i)
-        padded[200 + i] = pcm[i] - double(0.97f) * pcm[i - 1];
-
     int low[128]{}, high[128];
     for (int m = 0; m < 128; ++m) {
-        auto row = bank.data() + 257 * m;
+        auto row = bank + 257 * m;
         high[m] = 257;
         while (low[m] < 257 && !row[low[m]]) ++low[m];
         while (high[m] > low[m] && !row[high[m] - 1]) --high[m];
@@ -104,7 +98,13 @@ void features(Runtime &rt, const float *pcm, size_t count, std::vector<float> &m
     static const FFT fft;
     for (size_t t = 0; t < valid; ++t) {
         float power[257];
-        fft.power(padded.data() + t * 160, window, power);
+        double frame[400]{};
+        int start = int(t * 160) - 200;
+        for (int j = std::max(0, -start); j < 400 && start + j < int(count); ++j) {
+            int i = start + j;
+            frame[j] = pcm[i] - (i ? double(0.97f) * pcm[i - 1] : 0);
+        }
+        fft.power(frame, window, power);
         for (int m = 0; m < 128; ++m) {
             double energy = 0;
             for (int k = low[m]; k < high[m]; ++k)

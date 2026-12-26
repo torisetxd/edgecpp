@@ -123,8 +123,18 @@ Runtime::Runtime(const std::string &path, int threads, bool accelerate, size_t r
         s.uploaded.reset(ggml_backend_alloc_ctx_tensors(ctx, backend));
         if (!s.uploaded) throw std::runtime_error("GPU weight allocation failed");
         ggml_backend_buffer_set_usage(s.uploaded.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-        for (auto [t, ptr] : upload) ggml_backend_tensor_set(t, ptr, 0, ggml_nbytes(t));
-        madvise(file.data, file.size, MADV_DONTNEED);
+        size_t released = 0;
+        const size_t page = sysconf(_SC_PAGESIZE);
+        for (auto [t, ptr] : upload) {
+            ggml_backend_tensor_set(t, ptr, 0, ggml_nbytes(t));
+            size_t end = static_cast<const char *>(ptr) - file.data + ggml_nbytes(t);
+            end -= end % page;
+            if (end > released + (8u << 20)) {
+                madvise(file.data + released, end - released, MADV_DONTNEED);
+                released = end;
+            }
+        }
+        madvise(file.data + released, file.size - released, MADV_DONTNEED);
     }
     constexpr size_t nodes = 16384;
     auto bytes = nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(nodes, false);
