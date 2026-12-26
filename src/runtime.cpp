@@ -1,0 +1,169 @@
+#include "runtime.hpp"
+#include <ggml-cpp.h>
+#include <ggml-cpu.h>
+#ifdef EDGE_CUDA
+#include <ggml-cuda.h>
+#endif
+#ifdef EDGE_VULKAN
+#include <ggml-vulkan.h>
+#endif
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <unordered_map>
+
+namespace edge::detail {
+namespace {
+struct Mapping {
+    char *data;
+    size_t size;
+
+    explicit Mapping(const std::string &path) {
+        int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) throw std::runtime_error("Cannot open model: " + path);
+        struct stat st{};
+        if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 24) {
+            close(fd);
+            throw std::runtime_error("Expected a GGUF model file");
+        }
+        size = st.st_size;
+        data = static_cast<char *>(mmap(nullptr, size, PROT_READ, MAP_PRIVATE, fd, 0));
+        close(fd);
+        if (data == MAP_FAILED) throw std::runtime_error("Cannot map model");
+    }
+    ~Mapping() { munmap(data, size); }
+};
+
+ggml_backend_t accelerator(size_t bytes, size_t reserve) {
+    auto fits = [=](size_t available) {
+        return available >= bytes && available - bytes >= reserve;
+    };
+#ifdef EDGE_CUDA
+    if (ggml_backend_cuda_get_device_count() > 0) {
+        size_t available, total;
+        ggml_backend_cuda_get_device_memory(0, &available, &total);
+        if (fits(available)) {
+            if (auto b = ggml_backend_cuda_init(0)) return b;
+        }
+    }
+#endif
+#ifdef EDGE_VULKAN
+    if (ggml_backend_vk_get_device_count() > 0) {
+        size_t available, total;
+        ggml_backend_vk_get_device_memory(0, &available, &total);
+        if (fits(available)) return ggml_backend_vk_init(0);
+    }
+#endif
+    (void)fits;
+    return nullptr;
+}
+}
+
+struct Runtime::Storage {
+    explicit Storage(const std::string &path) : file(path) {}
+    Mapping file;
+    gguf_context_ptr metadata;
+    ggml_context_ptr weights;
+    ggml_backend_ptr device;
+    ggml_backend_buffer_ptr host, uploaded;
+    ggml_context_ptr arena;
+    ggml_gallocr_ptr scratch;
+    std::unordered_map<std::string, ggml_tensor *> index;
+};
+
+Runtime::~Runtime() = default;
+
+Runtime::Runtime(const std::string &path, int threads, bool accelerate, size_t reserve)
+    : storage(std::make_unique<Storage>(path)), gpu(accelerate) {
+    auto &s = *storage;
+    auto &file = s.file;
+    ggml_context *ctx = nullptr;
+    s.metadata.reset(gguf_init_from_buffer(file.data, file.size, {true, &ctx}));
+    s.weights.reset(ctx);
+    meta = s.metadata.get();
+    if (!meta || !ctx) throw std::runtime_error("Malformed GGUF");
+    auto arch = gguf_find_key(meta, "general.architecture");
+    auto layers = gguf_find_key(meta, "stt.cohere_v2.encoder.n_layers");
+    if (arch < 0 || gguf_get_kv_type(meta, arch) != GGUF_TYPE_STRING ||
+        std::string(gguf_get_val_str(meta, arch)) != "cohere_v2" ||
+        layers < 0 || gguf_get_kv_type(meta, layers) != GGUF_TYPE_UINT32 ||
+        gguf_get_val_u32(meta, layers) != 24)
+        throw std::runtime_error("Expected handy-computer Cohere Transcribe 2 Nano GGUF");
+
+    s.device.reset(gpu ? accelerator(file.size, reserve) : ggml_backend_cpu_init());
+    backend = s.device.get();
+    if (!backend) throw std::runtime_error("Backend unavailable or insufficient free memory");
+    if (!gpu) ggml_backend_cpu_set_n_threads(backend, threads);
+
+    s.host.reset(ggml_backend_cpu_buffer_from_ptr(file.data, file.size));
+    if (!s.host) throw std::bad_alloc();
+    ggml_backend_buffer_set_usage(s.host.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    const auto base = gguf_get_data_offset(meta);
+    if (base > file.size) throw std::runtime_error("Missing weights");
+    std::vector<std::pair<ggml_tensor *, const void *>> upload;
+    for (auto *t = ggml_get_first_tensor(ctx); t; t = ggml_get_next_tensor(ctx, t)) {
+        const std::string name = t->name;
+        auto id = gguf_find_tensor(meta, t->name);
+        if (id < 0 || !s.index.emplace(name, t).second) throw std::runtime_error("Invalid tensor name");
+        const auto offset = gguf_get_tensor_offset(meta, id);
+        if (offset > file.size - base || ggml_nbytes(t) > file.size - base - offset)
+            throw std::runtime_error("Truncated tensor: " + name);
+        const bool matrix = ggml_n_dims(t) == 2;
+        if (t->type != GGML_TYPE_F32 && !(matrix && (t->type == GGML_TYPE_Q4_K ||
+            t->type == GGML_TYPE_Q5_K || t->type == GGML_TYPE_Q6_K || t->type == GGML_TYPE_Q8_0)))
+            throw std::runtime_error("Unsupported tensor type: " + name);
+        auto *ptr = file.data + base + offset;
+        if (gpu && name.rfind("frontend.", 0) != 0 && name.rfind("ts.", 0) != 0)
+            upload.emplace_back(t, ptr);
+        else if (ggml_backend_tensor_alloc(s.host.get(), t, ptr) != GGML_STATUS_SUCCESS)
+            throw std::runtime_error("Cannot bind tensor: " + name);
+    }
+    if (gpu) {
+        s.uploaded.reset(ggml_backend_alloc_ctx_tensors(ctx, backend));
+        if (!s.uploaded) throw std::runtime_error("GPU weight allocation failed");
+        ggml_backend_buffer_set_usage(s.uploaded.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (auto [t, ptr] : upload) ggml_backend_tensor_set(t, ptr, 0, ggml_nbytes(t));
+        madvise(file.data, file.size, MADV_DONTNEED);
+    }
+    constexpr size_t nodes = 16384;
+    auto bytes = nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(nodes, false);
+    s.arena.reset(ggml_init({bytes, nullptr, true}));
+    s.scratch.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));
+    if (!s.arena || !s.scratch) throw std::bad_alloc();
+}
+
+ggml_tensor *Runtime::weight(const std::string &name, std::initializer_list<int64_t> shape) {
+    auto it = storage->index.find(name);
+    if (it == storage->index.end()) throw std::runtime_error("Missing tensor: " + name);
+    auto *t = it->second;
+    int i = 0;
+    for (auto dim : shape)
+        if (t->ne[i++] != dim) throw std::runtime_error("Wrong tensor shape: " + name);
+    for (; i < GGML_MAX_DIMS; ++i)
+        if (t->ne[i] != 1) throw std::runtime_error("Wrong tensor rank: " + name);
+    return t;
+}
+
+ggml_context *Runtime::begin() {
+    ggml_reset(storage->arena.get());
+    return storage->arena.get();
+}
+
+void Runtime::allocate(ggml_cgraph *graph) {
+    if (gpu) {
+        for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
+            auto *node = ggml_graph_node(graph, i);
+            if (!ggml_backend_supports_op(backend, node))
+                throw std::runtime_error(std::string("GPU does not support ") + ggml_op_desc(node));
+        }
+    }
+    if (!ggml_gallocr_alloc_graph(storage->scratch.get(), graph))
+        throw std::runtime_error("Activation allocation failed");
+}
+
+void Runtime::compute(ggml_cgraph *graph) {
+    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
+        throw std::runtime_error("Inference failed");
+}
+}

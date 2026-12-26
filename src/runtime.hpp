@@ -1,0 +1,33 @@
+#pragma once
+#include <ggml.h>
+#include <ggml-backend.h>
+#include <gguf.h>
+#include <cstdint>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace edge::detail {
+struct Runtime {
+    struct Storage;
+    std::unique_ptr<Storage> storage;
+    ggml_backend_t backend = nullptr;
+    bool gpu;
+    gguf_context *meta = nullptr;
+    std::vector<float> mel;
+
+    Runtime(const std::string &path, int threads, bool accelerate, size_t reserve);
+    ~Runtime();
+    ggml_tensor *weight(const std::string &name, std::initializer_list<int64_t> shape);
+    ggml_context *begin();
+    void allocate(ggml_cgraph *graph);
+    void compute(ggml_cgraph *graph);
+};
+
+void features(Runtime &, const float *, size_t, std::vector<float> &);
+std::vector<int32_t> prompt(Runtime &, const std::string &, const std::string &, int &);
+std::string text(Runtime &, const std::vector<int32_t> &);
+void encode(Runtime &, const float *, int, ggml_tensor *);
+std::vector<int32_t> decode(Runtime &, const float *, int, const std::vector<int32_t> &, int);
+}
