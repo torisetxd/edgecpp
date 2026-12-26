@@ -81,7 +81,7 @@ The ARM64 default targets `armv8.2-a+dotprod+fp16` for modern devices such as th
 override `GGML_CPU_ARM_ARCH` for older cores. The model must be a regular file, not a
 compressed APK asset. On Snapdragon 8 Elite (SM8750) the runtime defaults to six CPU
 threads and skips Vulkan even in accelerated builds: the tested Adreno 830 driver
-returned incorrect results. Use the smaller CPU-only binary on the base Galaxy S25.
+returned incorrect results. Use the smaller CPU-only binary for one-shot S25 requests or OpenCL for warm sessions.
 Other Android devices default to at most four CPU threads. `--threads` overrides the
 worker count.
 
@@ -91,6 +91,43 @@ cross-compilation point `Vulkan_GLSLC_EXECUTABLE` at the host tool, `SPIRV-Heade
 at the installed CMake package and `Vulkan_INCLUDE_DIR` at an isolated header root
 containing `vulkan/` and `vk_video/` (not the whole host `/usr/include`). Link against
 the NDK Vulkan library. For a Linux Vulkan build use `build/vulkan` and the same option.
+
+### Adreno OpenCL (optional, experimental)
+
+On the Galaxy S25 the hybrid backend runs the encoder on OpenCL and the autoregressive
+decoder on CPU. Only the projected frames cross the boundary. The decoder uses mapped
+weights because the pinned OpenCL backend cannot look up rows in the quantized
+embedding table. The first call compiles or loads kernels and uploads weights, so
+**Android uses OpenCL only with `keep_alive` or `persistent`**. One-shot requests
+still use CPU. `-ng` forces CPU in a warm session too.
+
+Build in a separate directory from CUDA/Vulkan. Supply Khronos OpenCL headers (the
+directory containing `CL/cl.h`) and a matching ARM64 `libOpenCL.so` for linking.
+On the tested phone the latter was available at `/vendor/lib64/libOpenCL.so`.
+Do not bundle the phone's driver library in your application. Python is used by ggml
+on the build host to embed the OpenCL kernels, not by the runtime.
+
+```sh
+uv venv build/cl-python
+cmake -S . -B build/android-cl -G Ninja -DCMAKE_BUILD_TYPE=Release \\
+  -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \\
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DEDGE_OPENCL=ON \\
+  -DPython3_EXECUTABLE="$PWD/build/cl-python/bin/python" \\
+  -DOpenCL_INCLUDE_DIR="$OPENCL_HEADERS" -DOpenCL_LIBRARY="$OPENCL_ARM64_LIBRARY"
+cmake --build build/android-cl -j 4
+```
+
+The device must expose `libOpenCL.so` to load this binary. Apps targeting Android 12+
+should declare `<uses-native-library android:name="libOpenCL.so" android:required="false" />`
+under `application` and provide a CPU-only build if the library is absent. Set
+`GGML_OPENCL_KERNEL_CACHE_DIR` to an app-private writable cache directory before the
+first request to reuse compiled kernels. One resident engine at a time can use the
+shared OpenCL device; another engine falls back to CPU. Unload releases model and
+graph buffers but the process-wide OpenCL runtime and kernels remain initialized.
+
+Pass multiple `-f` arguments to process files sequentially through one engine.
+For instance on the device, `./edgecpp -m Q8_0.gguf --persistent --stats -f first.wav -f second.wav`
+prints each transcript in order and reports `OpenCL+CPU` on stderr when accelerated.
 
 ## Embedding
 

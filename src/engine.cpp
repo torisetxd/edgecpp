@@ -33,6 +33,7 @@ Transcript run(detail::Runtime &rt, const float *pcm, size_t samples,
                const std::string &language, const std::string &style) {
     Transcript result;
     result.backend = ggml_backend_name(rt.backend);
+    if (rt.decoder != rt.backend) result.backend += "+CPU";
     int eos;
     auto prefix = detail::prompt(rt, language, style, eos);
     while (samples) {
@@ -70,7 +71,9 @@ struct Engine::State {
         __system_property_get("ro.soc.model", soc);
         const bool elite = std::string_view(soc) == "SM8750";
         const unsigned cap = elite ? 6 : 4;
-#ifdef EDGE_VULKAN
+#ifdef EDGE_OPENCL
+        if (!options.persistent && !options.keep_alive.count()) options.use_gpu = false;
+#elif defined(EDGE_VULKAN)
         if (elite && options.use_gpu) {
             options.use_gpu = false;
             backend_note = "Adreno 830 Vulkan produced incorrect Nano results";
@@ -81,7 +84,7 @@ struct Engine::State {
 #endif
         if (!options.threads)
             options.threads = std::clamp(std::thread::hardware_concurrency(), 1u, cap);
-#if !defined(EDGE_CUDA) && !defined(EDGE_VULKAN)
+#if !defined(EDGE_CUDA) && !defined(EDGE_VULKAN) && !defined(EDGE_OPENCL)
         options.use_gpu = false;
 #endif
         if (!options.persistent && options.keep_alive.count()) {

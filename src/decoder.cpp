@@ -107,7 +107,7 @@ std::vector<int32_t> decode(Runtime &rt, const float *mel, int valid,
                      weight("ffn.up_proj", {width, hidden}), weight("ffn.down_proj", {hidden, width})};
     }
 
-    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(cache.get(), rt.backend));
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(cache.get(), rt.decoder));
     if (!buffer) throw std::runtime_error("Cannot allocate decoder cache");
     encode(rt, mel, valid, audio);
 
@@ -140,7 +140,7 @@ std::vector<int32_t> decode(Runtime &rt, const float *mel, int valid,
         Tensor next = ggml_argmax(ctx, ggml_mul_mat(ctx, embedding, step.norm(x, final_norm)));
         ggml_set_output(next);
         ggml_build_forward_expand(graph, next);
-        rt.allocate(graph);
+        rt.allocate(graph, true);
 
         ggml_backend_tensor_set(ids, past ? &result.back() : prompt.data(), 0, ggml_nbytes(ids));
         ggml_backend_tensor_set(pos, positions + past, 0, ggml_nbytes(pos));
@@ -151,7 +151,7 @@ std::vector<int32_t> decode(Runtime &rt, const float *mel, int valid,
                     causal[row * count + col] = -std::numeric_limits<float>::infinity();
             ggml_backend_tensor_set(mask, causal.data(), 0, ggml_nbytes(mask));
         }
-        rt.compute(graph);
+        rt.compute(graph, true);
         int32_t token;
         ggml_backend_tensor_get(next, &token, 0, sizeof(token));
         if (token == eos) break;

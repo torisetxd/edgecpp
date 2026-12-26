@@ -7,6 +7,11 @@
 #ifdef EDGE_VULKAN
 #include <ggml-vulkan.h>
 #endif
+#ifdef EDGE_OPENCL
+#include <ggml-opencl.h>
+#include <fstream>
+#include <mutex>
+#endif
 #include <algorithm>
 #include <string_view>
 #include <fcntl.h>
@@ -37,7 +42,7 @@ struct Mapping {
     ~Mapping() { munmap(data, size); }
 };
 
-ggml_backend_t accelerator(size_t bytes, size_t reserve) {
+std::shared_ptr<ggml_backend> accelerator(size_t bytes, size_t reserve) {
     auto fits = [=](size_t available) {
         return available >= bytes && available - bytes >= reserve;
     };
@@ -46,7 +51,34 @@ ggml_backend_t accelerator(size_t bytes, size_t reserve) {
         size_t available, total;
         ggml_backend_cuda_get_device_memory(0, &available, &total);
         if (fits(available)) {
-            if (auto b = ggml_backend_cuda_init(0)) return b;
+            if (auto b = ggml_backend_cuda_init(0)) return ggml_backend_ptr(b);
+        }
+    }
+#endif
+#ifdef EDGE_OPENCL
+    auto reg = ggml_backend_opencl_reg();
+    if (reg && ggml_backend_reg_dev_count(reg)) {
+        auto dev = ggml_backend_reg_dev_get(reg, 0);
+        size_t available = 0, total = 0;
+        ggml_backend_dev_memory(dev, &available, &total);
+#ifdef __ANDROID__
+        std::ifstream mem("/proc/meminfo");
+        std::string key, unit;
+        size_t kib;
+        while (mem >> key >> kib >> unit) {
+            if (key == "MemAvailable:") {
+                available = std::min(available, kib * 1024);
+                break;
+            }
+        }
+#endif
+        if (fits(available)) {
+            // ggml OpenCL shares a process-wide command queue and mutable kernel state.
+            static std::mutex mutex;
+            std::lock_guard lock(mutex);
+            static std::shared_ptr<ggml_backend> device(ggml_backend_opencl_init(), ggml_backend_free);
+            if (device.use_count() > 1) throw std::runtime_error("OpenCL device is busy");
+            return device;
         }
     }
 #endif
@@ -54,7 +86,7 @@ ggml_backend_t accelerator(size_t bytes, size_t reserve) {
     if (ggml_backend_vk_get_device_count() > 0) {
         size_t available, total;
         ggml_backend_vk_get_device_memory(0, &available, &total);
-        if (fits(available)) return ggml_backend_vk_init(0);
+        if (fits(available)) return ggml_backend_ptr(ggml_backend_vk_init(0));
     }
 #endif
     (void)fits;
@@ -78,10 +110,11 @@ struct Runtime::Storage {
     Mapping file;
     gguf_context_ptr metadata;
     ggml_context_ptr weights;
-    ggml_backend_ptr device;
+    std::shared_ptr<ggml_backend> device;
+    ggml_backend_ptr cpu;
     ggml_backend_buffer_ptr host, uploaded;
     ggml_context_ptr arena;
-    ggml_gallocr_ptr scratch;
+    ggml_gallocr_ptr scratch, cpu_scratch;
     std::unordered_map<std::string, ggml_tensor *> index;
 };
 
@@ -104,10 +137,21 @@ Runtime::Runtime(const std::string &path, int threads, bool accelerate, size_t r
         gguf_get_val_u32(meta, layers) != 24)
         throw std::runtime_error("Expected handy-computer Cohere Transcribe 2 Nano GGUF");
 
-    s.device.reset(gpu ? accelerator(file.size, reserve) : ggml_backend_cpu_init());
+    if (gpu) s.device = accelerator(file.size, reserve);
+    else s.device = ggml_backend_ptr(ggml_backend_cpu_init());
     backend = s.device.get();
     if (!backend) throw std::runtime_error("Backend unavailable or insufficient free memory");
-    if (!gpu) ggml_backend_cpu_set_n_threads(backend, threads);
+    decoder = backend;
+#ifdef EDGE_OPENCL
+    if (gpu && ggml_backend_is_opencl(backend)) {
+        s.cpu.reset(ggml_backend_cpu_init());
+        if (!s.cpu) throw std::runtime_error("Cannot initialize CPU decoder");
+        decoder = s.cpu.get();
+        s.cpu_scratch.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(decoder)));
+        if (!s.cpu_scratch) throw std::bad_alloc();
+    }
+#endif
+    if (!gpu || s.cpu) ggml_backend_cpu_set_n_threads(decoder, threads);
 
     s.host.reset(ggml_backend_cpu_buffer_from_ptr(file.data, file.size));
     if (!s.host) throw std::bad_alloc();
@@ -133,7 +177,7 @@ Runtime::Runtime(const std::string &path, int threads, bool accelerate, size_t r
         auto *ptr = file.data + base + offset;
         const bool compute_weight = name.rfind("frontend.", 0) != 0 && name.rfind("ts.", 0) != 0;
         if (compute_weight) hot_end = base + offset + ggml_nbytes(t);
-        if (gpu && compute_weight)
+        if (gpu && compute_weight && !(s.cpu && name.rfind("dec.", 0) == 0))
             upload.emplace_back(t, ptr);
         else if (ggml_backend_tensor_alloc(s.host.get(), t, ptr) != GGML_STATUS_SUCCESS)
             throw std::runtime_error("Cannot bind tensor: " + name);
@@ -185,20 +229,21 @@ ggml_context *Runtime::begin() {
     return storage->arena.get();
 }
 
-void Runtime::allocate(ggml_cgraph *graph) {
-    if (gpu) {
+void Runtime::allocate(ggml_cgraph *graph, bool decoding) {
+    bool on_cpu = decoding && storage->cpu;
+    if (gpu && !on_cpu) {
         for (int i = 0; i < ggml_graph_n_nodes(graph); ++i) {
             auto *node = ggml_graph_node(graph, i);
             if (!ggml_backend_supports_op(backend, node))
                 throw std::runtime_error(std::string("GPU does not support ") + ggml_op_desc(node));
         }
     }
-    if (!ggml_gallocr_alloc_graph(storage->scratch.get(), graph))
+    if (!ggml_gallocr_alloc_graph(on_cpu ? storage->cpu_scratch.get() : storage->scratch.get(), graph))
         throw std::runtime_error("Activation allocation failed");
 }
 
-void Runtime::compute(ggml_cgraph *graph) {
-    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS)
+void Runtime::compute(ggml_cgraph *graph, bool decoding) {
+    if (ggml_backend_graph_compute(decoding ? decoder : backend, graph) != GGML_STATUS_SUCCESS)
         throw std::runtime_error("Inference failed");
 }
 }

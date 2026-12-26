@@ -167,13 +167,16 @@ void encode(Runtime &rt, const float *mel, int valid, ggml_tensor *output) {
     }
     x = enc.dense(enc.norm(x, "enc.final_norm"), "enc_dec_proj", 1024, false);
     auto *graph = ggml_new_graph_custom(ctx, 16384, false);
-    ggml_build_forward_expand(graph, ggml_cpy(ctx, x, output));
+    const bool to_host = rt.decoder != rt.backend;
+    if (to_host) ggml_set_output(x);
+    ggml_build_forward_expand(graph, to_host ? x : ggml_cpy(ctx, x, output));
     rt.allocate(graph);
     std::vector<int32_t> indices(time);
     std::iota(indices.begin(), indices.end(), 0);
     ggml_backend_tensor_set(input, mel, 0, ggml_nbytes(input));
     ggml_backend_tensor_set(positions, indices.data(), 0, ggml_nbytes(positions));
     rt.compute(graph);
+    if (to_host) ggml_backend_tensor_get(x, output->data, 0, ggml_nbytes(output));
 }
 
 } // namespace edge::detail

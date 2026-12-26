@@ -72,7 +72,8 @@ void memory() {
 
 int main(int argc, char **argv) try {
     edge::Options options;
-    std::string path, file = "-", language = "auto", style = "clean";
+    std::string path, language = "auto", style = "clean";
+    std::vector<std::string> files;
     int repeat = 1;
     bool stats = false, prefetch = false;
     for (int i = 1; i < argc; ++i) {
@@ -82,7 +83,7 @@ int main(int argc, char **argv) try {
             return argv[i];
         };
         if (arg == "-m") path = value();
-        else if (arg == "-f") file = value();
+        else if (arg == "-f") files.push_back(value());
         else if (arg == "-l") language = value();
         else if (arg == "--transcript-mode") style = value();
         else if (arg == "--threads") options.threads = std::stoi(value());
@@ -95,7 +96,7 @@ int main(int argc, char **argv) try {
         else if (arg == "--prefetch") prefetch = true;
         else if (arg == "-h" || arg == "--help") {
             std::cout << "edgecpp -m MODEL --prefetch\n"
-                         "edgecpp -m MODEL [-f WAV|-] [-l auto|CODE] [--transcript-mode clean|verbatim]\n"
+                         "edgecpp -m MODEL [-f WAV|-]... [-l auto|CODE] [--transcript-mode clean|verbatim]\n"
                          "        [-ng] [--threads N] [--headroom-mib N] [--repeat N] [--stats]\n"
                          "        [--persistent | --keep-ms N]\n";
             return 0;
@@ -106,29 +107,32 @@ int main(int argc, char **argv) try {
         edge::Engine(path).prefetch();
         return 0;
     }
-    std::ifstream input;
-    if (file != "-") {
-        input.open(file, std::ios::binary);
-        if (!input) throw std::runtime_error("Cannot open WAV: " + file);
-    }
-    auto pcm = wav(file == "-" ? std::cin : input);
     edge::Engine engine(path, options);
-    std::string first;
-    for (int i = 0; i < repeat; ++i) {
-        using Clock = std::chrono::steady_clock;
-        auto start = Clock::now();
-        auto result = engine.transcribe(pcm.data(), pcm.size(), language, style);
-        double sec = std::chrono::duration<double>(Clock::now() - start).count();
-        if (!result.fallback_reason.empty()) std::cerr << "CPU fallback: " << result.fallback_reason << '\n';
-        if (!i) {
-            first = result.text;
-            std::cout << first << std::endl;
-        } else if (result.text != first) std::cerr << "Transcript changed on run " << i+1 << '\n';
-        if (stats) {
-            double rtf = sec * 16000 / pcm.size();
-            std::cerr << "run=" << i+1 << " backend=" << result.backend << " ms=" << sec*1000
-                      << " rtf=" << rtf << " speed=" << 1/rtf;
-            memory();
+    if (files.empty()) files.push_back("-");
+    for (const auto &file : files) {
+        std::ifstream input;
+        if (file != "-") {
+            input.open(file, std::ios::binary);
+            if (!input) throw std::runtime_error("Cannot open WAV: " + file);
+        }
+        auto pcm = wav(file == "-" ? std::cin : input);
+        std::string first;
+        for (int i = 0; i < repeat; ++i) {
+            using Clock = std::chrono::steady_clock;
+            auto start = Clock::now();
+            auto result = engine.transcribe(pcm.data(), pcm.size(), language, style);
+            double sec = std::chrono::duration<double>(Clock::now() - start).count();
+            if (!result.fallback_reason.empty()) std::cerr << "CPU fallback: " << result.fallback_reason << '\n';
+            if (!i) {
+                first = result.text;
+                std::cout << first << std::endl;
+            } else if (result.text != first) std::cerr << "Transcript changed on run " << i+1 << '\n';
+            if (stats) {
+                double rtf = sec * 16000 / pcm.size();
+                std::cerr << "run=" << i+1 << " backend=" << result.backend << " ms=" << sec*1000
+                          << " rtf=" << rtf << " speed=" << 1/rtf;
+                memory();
+            }
         }
     }
     if (stats) {

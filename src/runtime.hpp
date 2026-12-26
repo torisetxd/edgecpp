@@ -14,6 +14,7 @@ struct Runtime {
     std::unique_ptr<Storage> storage;
     ggml_backend_t backend = nullptr;
     bool gpu;
+    ggml_backend_t decoder = nullptr;
     gguf_context *meta = nullptr;
     std::vector<float> mel;
 
@@ -21,8 +22,8 @@ struct Runtime {
     ~Runtime();
     ggml_tensor *weight(const std::string &name, std::initializer_list<int64_t> shape);
     ggml_context *begin();
-    void allocate(ggml_cgraph *graph);
-    void compute(ggml_cgraph *graph);
+    void allocate(ggml_cgraph *graph, bool decoding = false);
+    void compute(ggml_cgraph *graph, bool decoding = false);
 };
 
 void prefetch_file(const std::string &path);
