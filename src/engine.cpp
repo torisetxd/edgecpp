@@ -5,7 +5,11 @@
 #include <condition_variable>
 #include <limits>
 #include <mutex>
+#include <string_view>
 #include <thread>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 namespace edge {
 namespace {
@@ -49,6 +53,7 @@ struct Engine::State {
     using Clock = std::chrono::steady_clock;
     std::string path;
     Options options;
+    std::string backend_note;
     std::unique_ptr<detail::Runtime> runtime;
     std::mutex mutex;
     std::condition_variable changed;
@@ -60,14 +65,22 @@ struct Engine::State {
         if (options.threads < 0 || options.threads > GGML_MAX_N_THREADS ||
             options.keep_alive.count() < 0 || options.keep_alive > std::chrono::hours(24 * 365))
             throw std::invalid_argument("Invalid thread count or residency interval");
-        if (!options.threads) {
 #ifdef __ANDROID__
-            constexpr unsigned cap = 4;
-#else
-            constexpr unsigned cap = 8;
-#endif
-            options.threads = std::clamp(std::thread::hardware_concurrency(), 1u, cap);
+        char soc[PROP_VALUE_MAX]{};
+        __system_property_get("ro.soc.model", soc);
+        const bool elite = std::string_view(soc) == "SM8750";
+        const unsigned cap = elite ? 6 : 4;
+#ifdef EDGE_VULKAN
+        if (elite && options.use_gpu) {
+            options.use_gpu = false;
+            backend_note = "Adreno 830 Vulkan produced incorrect Nano results";
         }
+#endif
+#else
+        constexpr unsigned cap = 8;
+#endif
+        if (!options.threads)
+            options.threads = std::clamp(std::thread::hardware_concurrency(), 1u, cap);
 #if !defined(EDGE_CUDA) && !defined(EDGE_VULKAN)
         options.use_gpu = false;
 #endif
@@ -119,7 +132,7 @@ Transcript Engine::transcribe(const float *pcm, size_t samples, const std::strin
     std::lock_guard lock(s.mutex);
     const auto &opt = s.options;
     bool gpu = s.runtime ? s.runtime->gpu : opt.use_gpu;
-    std::string reason;
+    std::string reason = s.backend_note;
     for (;;) {
         try {
             if (!s.runtime)

@@ -79,7 +79,13 @@ cmake --build build/android -j 4
 
 The ARM64 default targets `armv8.2-a+dotprod+fp16` for modern devices such as the S25;
 override `GGML_CPU_ARM_ARCH` for older cores. The model must be a regular file, not a
-compressed APK asset. For optional GPU acceleration add `-DEDGE_VULKAN=ON`, use a host
+compressed APK asset. On Snapdragon 8 Elite (SM8750) the runtime defaults to six CPU
+threads and skips Vulkan even in accelerated builds: the tested Adreno 830 driver
+returned incorrect results. Use the smaller CPU-only binary on the base Galaxy S25.
+Other Android devices default to at most four CPU threads. `--threads` overrides the
+worker count.
+
+For optional GPU acceleration on other devices add `-DEDGE_VULKAN=ON`, use a host
 `glslc`, install SPIRV-Headers and provide Vulkan-Headers with **Vulkan-Hpp**. For
 cross-compilation point `Vulkan_GLSLC_EXECUTABLE` at the host tool, `SPIRV-Headers_DIR`
 at the installed CMake package and `Vulkan_INCLUDE_DIR` at an isolated header root

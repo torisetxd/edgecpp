@@ -92,9 +92,43 @@ text matched the corresponding reference for both quantizations and all timed ba
 
 - Linux Vulkan on the 4080 Super returned the correct Q4 JFK text. The initial
   shader/pipeline startup was expensive: 20.49 s first call versus 54.2 ms warm.
-- Android NDK r27c, API 28, ARM64 CPU and Vulkan cross-builds passed. Stripped
-  runners were approximately 1.5 MiB CPU and 38 MiB Vulkan. No Android device was
-  attached; the Galaxy S25 CPU throughput target and GPU operation remain unverified.
+
+## Galaxy S25 (base SM-S931B)
+
+Android 16, Snapdragon 8 Elite SM8750, Adreno 830. NDK r27c, API 28 ARM64 release
+builds, `armv8.2-a+dotprod+fp16`. CPU-only and Vulkan-enabled stripped runners were
+about 1.4 and 37.3 MiB. Commands ran on the phone via ADB, not on the host.
+
+Six CPU threads, 11 s JFK, auto language, clean text, no timestamps. Cold here is a
+single fresh process measured on-device with `/system/bin/time -v`, with cached model
+files. Warm and reload are medians of requests 2–5; the reference reports only its
+last warm request. Peak RSS is from the five-request persistent process. Idle RSS
+is measured after explicit unload, before CLI exit. RSS includes mapped file pages.
+
+| Quant | Runner | Cold ms | Reload ms | Warm ms | Warm RTF | Peak RSS MiB | Idle MiB |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Q4_K_M | edgecpp | 748 (14.7×) | 712 (15.5×) | 652 (16.9×) | 0.0593 | 314 | 4.9 |
+| Q4_K_M | transcribe.cpp | 956 (11.5×) | — | 684 (16.1×) | 0.0622 | 366 | — |
+| Q8_0 | edgecpp | 694 (15.8×) | 624 (17.6×) | 555 (19.8×) | 0.0504 | 499 | 4.9 |
+| Q8_0 | transcribe.cpp | 701 (15.7×) | — | 509 (21.6×) | 0.0463 | 550 | — |
+
+The thread sweep covered 2, 4, 6 and 8 workers. In a separate 6/4/6 confirmation,
+warm medians were 631/849/651 ms for Q4 and 556/724/548 ms for Q8. Six workers
+became the default on SM8750. The phone was USB-connected, with normal Android
+scheduling and no frequency locks. These short runs do not establish sustained
+performance under prolonged thermal throttling.
+
+The CPU runs returned the desktop JFK transcript on both quantizations. On every
+sixth clip of the 73-clip labeled sample (indices 0, 6, …, 72), the final Android CPU
+build matched desktop edgecpp text exactly for both quants (26/26, English hint).
+This checks parity rather than ground-truth accuracy.
+
+The original
+Vulkan path failed to compile `mul_mat_vec_q4_k_f32_f32` and correctly retried on
+CPU. More importantly, Q8 returned repeated punctuation without reporting an error.
+Forcing a different quantized matvec or moving just the decoder to CPU did not
+restore correctness. SM8750 therefore skips Vulkan; both quantizations were checked
+again on the final Vulkan-enabled binary and returned correct CPU transcripts.
 
 ## Reproduce the timing runs
 
