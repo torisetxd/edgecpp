@@ -11,14 +11,18 @@
 
 namespace edge::detail {
 struct Cancelled : std::runtime_error {
-    Cancelled() : std::runtime_error("Transcription cancelled") {}
+    Cancelled() : std::runtime_error("Inference cancelled") {}
 };
+
+class Bpe;
 
 struct Runtime {
     struct Storage;
     std::unique_ptr<Storage> storage;
     ggml_backend_t backend = nullptr;
     bool gpu;
+    bool lfm2 = false;
+    std::unique_ptr<Bpe> tokenizer;
     ggml_backend_t decoder = nullptr;
     gguf_context *meta = nullptr;
     std::vector<float> mel;
@@ -35,6 +39,7 @@ struct Runtime {
     void compute(ggml_cgraph *graph, bool decoding = false);
 };
 
+Generation generate(Runtime &, const std::string &, int);
 void prefetch_file(const std::string &path);
 void features(Runtime &, const float *, size_t, std::vector<float> &);
 std::vector<int32_t> prompt(Runtime &, const std::string &, const std::string &, int &);

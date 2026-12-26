@@ -187,3 +187,34 @@ transcribe-cli -m build/Q4_K_M.gguf jfk.wav --threads 8 --backend cpu --style cl
 
 Remove `--repeat` and `--persistent` and time the entire process for the cold result.
 Substitute `Q8_0`, `dots.wav` and the CUDA-enabled reference with `--backend cuda` as needed.
+
+## U4 Mini — LFM2.5 230M
+
+Linux, same hardware as above. Warm filesystem cache, Q4_K_M, 32 input and
+13 generated tokens. Elapsed time is measured inside the process, including
+lazy initialization on run 1; it excludes process launch and teardown.
+
+```sh
+model=/path/to/titler-Q4_K_M.gguf
+for bin in build/edgecpp build/cuda/edgecpp; do
+  "$bin" -m "$model" --task title -p 'How can I split a large CSV into smaller files in Python?' --persistent --repeat 20 --stats
+done
+```
+
+| Backend | Run 1 | Median runs 2–20 | Host RSS run 1 → 20 | Host RSS after unload |
+| --- | ---: | ---: | ---: | ---: |
+| CPU | 106 ms | 58 ms | 170.8 → 171.5 MiB | 19.9 MiB |
+| CUDA | 377 ms | 19 ms | 575.6 → 575.6 MiB | 573.7 MiB |
+
+All repeats returned `{"sensitive": false, "title": "Python CSV splitting"}`.
+RSS includes retained allocator/driver memory, not GPU VRAM. Prefer CPU for
+one-off short prompts. No U4 Mini phone timings have been measured.
+
+Compared five raw prompts (two titles including multilingual input, STT cleanup,
+tool summary and a 502-token run summary) on each of Q4_K_M, Q6_K, Q8_0 and
+BF16. Input token counts and generated text matched CPU llama.cpp on 20/20.
+Reference: `llama-completion -ngl 0 --device none --no-op-offload --no-kv-offload
+--no-repack -fa on -t 8 -tb 4 -c 4096 -no-cnv --no-display-prompt --no-escape
+--no-warmup --temp 0 -n 40`, using the GGUF's 1.05 repeat penalty. CUDA also
+matched the CPU Docker title on all four exports. This is a parity check on a
+small sample, not a measure of task quality.

@@ -25,6 +25,15 @@ struct Transcript {
     bool truncated = false;
 };
 
+struct Generation {
+    std::string text;
+    std::string backend;
+    std::string fallback_reason;
+    int prompt_tokens = 0;
+    int generated_tokens = 0;
+    bool truncated = false;
+};
+
 class Engine {
 public:
     explicit Engine(std::string model_path, Options options = {});
@@ -33,6 +42,7 @@ public:
     Transcript transcribe(const float *mono_16khz, size_t samples,
                           const std::string &language = "auto",
                           const std::string &style = "clean");
+    Generation generate(const std::string &prompt, int max_tokens = 64);
     std::string load();
     void prefetch() const;
     void unload();

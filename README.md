@@ -1,9 +1,10 @@
 # edgecpp
 
-A C++17 inference library and WAV runner for **Cohere Transcribe 2 Nano**. The frontend,
-FastConformer graph, cached greedy decoder, GGUF loader and lifecycle are local. The only
-inference dependency is [ggml](https://github.com/ggml-org/ggml) for tensor kernels,
-backend allocation and activation lifetime planning. No transcribe.cpp or Python runtime.
+A C++17 inference library and CLI for **Cohere Transcribe 2 Nano** speech recognition
+and **U4 Mini (LFM2.5 230M)** text generation. Both graphs, tokenization, the GGUF
+loader and model lifecycle are local. The only inference dependency is
+[ggml](https://github.com/ggml-org/ggml) for tensor kernels and memory planning.
+No llama.cpp, transcribe.cpp, model server or Python runtime.
 
 [Benchmark results and measurement details](BENCHMARKS.md)
 
@@ -37,6 +38,48 @@ Builds fetch a hash-pinned ggml archive. For offline builds pass
 `-DFETCHCONTENT_SOURCE_DIR_GGML=/absolute/path/to/ggml` or supply a compatible existing
 `ggml` CMake target. Native Linux builds optimize for the build CPU; use
 `-DGGML_NATIVE=OFF` and select the GGML ISA flags for a different deployment CPU.
+
+## U4 Mini
+
+Use the private U4 Mini GGUF directly. No conversion, download or background
+service is needed. The Linux CMake build above includes both models.
+
+```sh
+model=/path/to/titler-Q4_K_M.gguf
+build/edgecpp -m "$model" --task title -p 'How can I split a large CSV into smaller files in Python?'
+git diff --cached | build/edgecpp -m "$model" --task commit
+printf '%s' 'um can you check the build again' | build/edgecpp -m "$model" --task clean_stt
+```
+
+The shortcuts format a single user message (title), a diff (commit), or a raw
+transcript without hints (clean_stt). These are direct generations, not the
+utility server's clipping, grammar, probability thresholds or JSON validation.
+Treat outputs as suggestions, not authoritative classifications.
+
+For other tasks pass the exact ChatML prefix with `--prompt STRING` or
+`--prompt -` (stdin). The runner prints just the continuation. In C++:
+
+```cpp
+edge::Engine model(path);
+auto result = model.generate("<|im_start|>hints\nnone<|im_end|>\n"
+                             "<|im_start|>stt\nhello um world<|im_end|>\n"
+                             "<|im_start|>clean_stt\n", 64);
+```
+
+`generate(prompt, max_tokens)` adds BOS, parses ChatML control tokens and stops at
+`<|im_end|>` or the generation limit (default 64, CLI `-n` / `--max-tokens`).
+Use trusted templates; do not concatenate untrusted control tokens into prompts.
+`Generation` reports text, backend, fallback reason, prompt and generated token
+counts, and whether the limit truncated the answer. Greedy selection honors the
+GGUF repeat penalty over the last 64 tokens. Non-ASCII word boundaries use OS
+character categories, which can differ from the training tokenizer on rare scripts.
+
+Supports the tied 14-layer 230M layout (Q4_K_M, Q6_K, Q8_0 and BF16), not all
+LFM variants. Prompt plus generation budget is capped at 8192 tokens. Prefill
+uses batches of up to 256 tokens. Each request owns two history samples per
+convolution channel and FP16 attention KV sized for its token budget. Warm
+residency reuses the weights, tokenizer and scratch, not prior conversations.
+CPU and CUDA are supported; OpenCL and Vulkan builds use CPU for this model.
 
 ### Linux file cache
 

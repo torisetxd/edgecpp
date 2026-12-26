@@ -34,7 +34,8 @@ if(NOT TARGET ggml)
     FetchContent_MakeAvailable(ggml)
 endif()
 
-add_library(edgecpp STATIC src/runtime.cpp src/engine.cpp src/audio.cpp src/encoder.cpp src/decoder.cpp)
+add_library(edgecpp STATIC src/runtime.cpp src/engine.cpp src/audio.cpp src/encoder.cpp src/decoder.cpp
+    src/lfm2.cpp src/bpe.cpp)
 set_target_properties(edgecpp PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(edgecpp PUBLIC include)
 target_compile_features(edgecpp PUBLIC cxx_std_17)

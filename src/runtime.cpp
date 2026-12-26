@@ -1,4 +1,5 @@
 #include "runtime.hpp"
+#include "bpe.hpp"
 #include <ggml-cpp.h>
 #include <ggml-cpu.h>
 #ifdef EDGE_CUDA
@@ -132,12 +133,34 @@ Runtime::Runtime(const std::string &path, int threads, bool accelerate, size_t r
     meta = s.metadata.get();
     if (!meta || !ctx) throw std::runtime_error("Malformed GGUF");
     auto arch = gguf_find_key(meta, "general.architecture");
-    auto layers = gguf_find_key(meta, "stt.cohere_v2.encoder.n_layers");
-    if (arch < 0 || gguf_get_kv_type(meta, arch) != GGUF_TYPE_STRING ||
-        std::string(gguf_get_val_str(meta, arch)) != "cohere_v2" ||
-        layers < 0 || gguf_get_kv_type(meta, layers) != GGUF_TYPE_UINT32 ||
-        gguf_get_val_u32(meta, layers) != 24)
-        throw std::runtime_error("Expected handy-computer Cohere Transcribe 2 Nano GGUF");
+    auto matches = [&](const char *key, uint32_t expected) {
+        auto id = gguf_find_key(meta, key);
+        return id >= 0 && gguf_get_kv_type(meta, id) == GGUF_TYPE_UINT32 && gguf_get_val_u32(meta, id) == expected;
+    };
+    if (arch < 0 || gguf_get_kv_type(meta, arch) != GGUF_TYPE_STRING)
+        throw std::runtime_error("Missing GGUF architecture");
+    std::string_view kind = gguf_get_val_str(meta, arch);
+    if (kind == "lfm2") {
+        lfm2 = true;
+        auto kv = gguf_find_key(meta, "lfm2.attention.head_count_kv");
+        if (kv < 0 || gguf_get_kv_type(meta, kv) != GGUF_TYPE_ARRAY ||
+            (gguf_get_arr_type(meta, kv) != GGUF_TYPE_UINT32 && gguf_get_arr_type(meta, kv) != GGUF_TYPE_INT32) ||
+            gguf_get_arr_n(meta, kv) != 14)
+            throw std::runtime_error("Invalid LFM2 block layout");
+        const auto *heads = static_cast<const uint32_t *>(gguf_get_arr_data(meta, kv));
+        for (int i = 0; i < 14; ++i)
+            if (heads[i] != (i == 0 || i % 2 ? 0u : 8u)) throw std::runtime_error("Unsupported LFM2 block layout");
+        if (!matches("lfm2.block_count", 14) || !matches("lfm2.embedding_length", 1024) ||
+            !matches("lfm2.feed_forward_length", 2560) || !matches("lfm2.attention.head_count", 16) ||
+            !matches("lfm2.shortconv.l_cache", 3) || !matches("lfm2.vocab_size", 65536) ||
+            !matches("tokenizer.ggml.eos_token_id", 7) || gguf_find_tensor(meta, "output.weight") >= 0)
+            throw std::runtime_error("Expected a tied LFM2.5 230M model");
+#if defined(EDGE_OPENCL) || (defined(EDGE_VULKAN) && !defined(EDGE_CUDA))
+        if (gpu) throw std::runtime_error("LFM2 supports CPU and CUDA");
+#endif
+    } else if (kind != "cohere_v2" || !matches("stt.cohere_v2.encoder.n_layers", 24)) {
+        throw std::runtime_error("Expected Cohere Transcribe 2 Nano or LFM2.5 230M GGUF");
+    }
 
     if (gpu) s.device = accelerator(file.size, reserve);
     else s.device = ggml_backend_ptr(ggml_backend_cpu_init());
@@ -179,7 +202,8 @@ Runtime::Runtime(const std::string &path, int threads, bool accelerate, size_t r
             throw std::runtime_error("Truncated tensor: " + name);
         const bool matrix = ggml_n_dims(t) == 2;
         if (t->type != GGML_TYPE_F32 && !(matrix && (t->type == GGML_TYPE_Q4_K ||
-            t->type == GGML_TYPE_Q5_K || t->type == GGML_TYPE_Q6_K || t->type == GGML_TYPE_Q8_0)))
+            t->type == GGML_TYPE_Q5_K || t->type == GGML_TYPE_Q6_K || t->type == GGML_TYPE_Q8_0 ||
+            (lfm2 && t->type == GGML_TYPE_BF16))))
             throw std::runtime_error("Unsupported tensor type: " + name);
         auto *ptr = file.data + base + offset;
         const bool compute_weight = name.rfind("frontend.", 0) != 0 && name.rfind("ts.", 0) != 0;
@@ -213,7 +237,7 @@ Runtime::Runtime(const std::string &path, int threads, bool accelerate, size_t r
         }
         madvise(file.data + released, file.size - released, MADV_DONTNEED);
     }
-    constexpr size_t nodes = 16384;
+    const size_t nodes = lfm2 ? 4096 : 16384;
     auto bytes = nodes * ggml_tensor_overhead() + ggml_graph_overhead_custom(nodes, false);
     s.arena.reset(ggml_init({bytes, nullptr, true}));
     s.scratch.reset(ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend)));

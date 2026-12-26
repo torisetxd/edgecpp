@@ -121,7 +121,7 @@ struct Engine::State {
     }
 
     template<class Action>
-    Transcript execute(bool loading, Action action) {
+    auto execute(bool loading, Action action) {
         std::lock_guard lock(mutex);
         bool gpu = runtime ? runtime->gpu : options.use_gpu;
         std::string reason = backend_note;
@@ -136,6 +136,9 @@ struct Engine::State {
                 finish(loading);
                 return result;
             } catch (const detail::Cancelled &) {
+                finish(false);
+                throw;
+            } catch (const std::invalid_argument &) {
                 finish(false);
                 throw;
             } catch (const std::exception &e) {
@@ -171,6 +174,15 @@ std::string Engine::load() {
     }).backend;
 }
 
+Generation Engine::generate(const std::string &prompt, int max_tokens) {
+    if (max_tokens < 1 || max_tokens > 8192 || prompt.size() > 1024 * 1024)
+        throw std::invalid_argument("Invalid generation budget or prompt too large");
+    return state->execute(false, [&](detail::Runtime &rt) {
+        if (!rt.lfm2) throw std::invalid_argument("Use transcribe() for Cohere models");
+        return detail::generate(rt, prompt, max_tokens);
+    });
+}
+
 void Engine::prefetch() const {
     detail::prefetch_file(state->path);
 }
@@ -188,6 +200,7 @@ Transcript Engine::transcribe(const float *pcm, size_t samples, const std::strin
         throw std::invalid_argument("Audio contains non-finite samples");
 
     return state->execute(false, [&](detail::Runtime &rt) {
+        if (rt.lfm2) throw std::invalid_argument("Use generate() for LFM2 models");
         return run(rt, pcm, samples, language, style);
     });
 }
