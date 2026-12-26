@@ -130,6 +130,51 @@ Forcing a different quantized matvec or moving just the decoder to CPU did not
 restore correctness. SM8750 therefore skips Vulkan; both quantizations were checked
 again on the final Vulkan-enabled binary and returned correct CPU transcripts.
 
+### S25 OpenCL encoder + CPU decoder
+
+The Adreno 830 OpenCL 3.0 driver worked with the pinned ggml kernels. The fully
+offloaded graph failed at `GET_ROWS` on the quantized token embedding, so only the
+encoder runs on the GPU. Unlike the failed Vulkan experiment, the hybrid produced
+the correct JFK text. `--stats` identifies the device as `OpenCL+CPU`.
+
+| Quant | First call (cached kernels) | Warm JFK | Warm RTF | CPU warm | Speedup |
+|---|---:|---:|---:|---:|---:|
+| Q4_K_M | 3,674 ms | 311 ms (35.3×) | 0.0283 | 652 ms | 2.10× |
+| Q8_0 | 3,152 ms | 304 ms (36.2×) | 0.0276 | 555 ms | 1.83× |
+
+JFK times are `transcribe` wall times; warm is the median of requests 2–6 in one
+process, with a 650 ms idle timer. CPU baselines above were measured separately,
+not in lockstep. The first call includes upload but **not** an empty kernel cache.
+The first ever full-offload attempt took about 25 seconds including kernel compilation
+and CPU fallback. The generated kernel cache was 8.5 MiB. In preliminary
+12-request hybrid runs with unloading between calls, median reload costs were
+2,191 ms Q4 and 2,066 ms Q8. This is slower than CPU for short requests, so the
+Android OpenCL build uses CPU unless warm or persistent residency is requested.
+The earlier hybrid also matched desktop reference text on the 35.33 s dots clip.
+
+On the same 73 labeled LibriSpeech clips as above, one persistent process per quant,
+English hint and clean style, both quants had 39 errors / 1,150 words (3.39% WER).
+Each matched its desktop CPU transcript exactly on 71/73 clips. Aggregate audio
+duration divided by total inference time for clips 2–73 was 25.2× Q4 and 26.2× Q8.
+These are short tests, not sustained thermal or battery benchmarks.
+
+**Memory is the main tradeoff.** The CLI's `/proc` RSS excludes much of the
+graphics allocation. The figures below use `adb shell dumpsys meminfo -s PID`,
+in MiB, while the same process was waiting for another WAV on stdin. The second
+sample was taken 1.4 seconds later, after an 800 ms idle timeout, not after exit.
+Graphics is included in total proportional set size (PSS), not additive.
+
+| Quant | Loaded graphics | Loaded PSS | Idle graphics | Idle PSS |
+|---|---:|---:|---:|---:|
+| Q4_K_M | 679 | 840 | 440 | 534 |
+| Q8_0 | 834 | 1,020 | 442 | 531 |
+
+Both processes correctly transcribed the second WAV after reloading. The model
+and graph allocations were released but the OpenCL device, kernel and driver state
+remained substantial. Use CPU for low idle memory, or isolate warm GPU inference
+in a worker process and exit it when finished. One-shot CPU routing and CPU fallback
+with an intentionally impossible 32 GiB GPU headroom were verified.
+
 ## Reproduce the timing runs
 
 Use the [build instructions](README.md) and pass a WAV from the reference samples:

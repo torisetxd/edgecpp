@@ -124,6 +124,8 @@ under `application` and provide a CPU-only build if the library is absent. Set
 first request to reuse compiled kernels. One resident engine at a time can use the
 shared OpenCL device; another engine falls back to CPU. Unload releases model and
 graph buffers but the process-wide OpenCL runtime and kernels remain initialized.
+On the S25 this left **about 530 MiB total PSS** after eviction. For low idle memory
+use CPU, or run the accelerated engine in a separate process that exits between sessions.
 
 Pass multiple `-f` arguments to process files sequentially through one engine.
 For instance on the device, `./edgecpp -m Q8_0.gguf --persistent --stats -f first.wav -f second.wav`
