@@ -1,0 +1,110 @@
+# Nano measurements
+
+AMD Ryzen 7 7800X3D (8 inference threads), RTX 4080 Super (16 GB), Linux x86-64.
+Release builds; ggml native CPU, CUDA SM 89. Comparison against
+[transcribe.cpp `fcdf11ce`](https://github.com/handy-computer/transcribe.cpp/tree/fcdf11ce393741db1bf7a84c9d3b6d74c6684866).
+The reference CUDA CLI used its own model code and registry with the same compiled
+ggml CUDA kernel archive as edgecpp. `jfk.wav` is 11 s and `dots.wav` is 35.332 s
+(both from the reference repository). Auto language, clean text, no timestamps.
+
+## Latency and memory
+
+- **Cold**: median elapsed wall time of three fresh CLI processes, including reading
+  WAV, backend initialization, model load, inference and process exit. Linux file cache
+  not flushed; these are not cold-disk measurements.
+- **Reload**: median of requests 2–8 in the same process, unloading the model and
+  backend on every request. Includes load and release but not process teardown.
+- **Warm**: persistent model; median of requests 2–8 for edgecpp. The reference
+  `--repeat 8` reports only its last mel + encode + decode time. Small differences
+  should not be read as a ranking. RTF = inference seconds / audio seconds.
+- RSS and VRAM are independent sampled maxima in the persistent run, in MiB, from
+  `/proc/PID/status` and NVML per-process compute memory at approximately 5 ms
+  intervals. Includes driver and library memory; short peaks may be missed.
+  Speed ratios use rounded times. The numbers are local observations, not guarantees.
+
+| Clip | Backend | Quant | Runner | Cold ms | Reload ms | Warm ms | Warm RTF | Peak RSS | Peak VRAM |
+|---|---|---|---|---:|---:|---:|---:|---:|---:|
+| jfk | CPU | Q4_K_M | edgecpp | 237.2 (46.4×) | 230.4 (47.7×) | 189.2 (58.1×) | 0.0172 | 320 | 0 |
+| jfk | CPU | Q4_K_M | transcribe.cpp | 274.4 (40.1×) | — | 218.2 (50.4×) | 0.0198 | 374 | 0 |
+| jfk | CPU | Q8_0 | edgecpp | 410.8 (26.8×) | 393.6 (27.9×) | 347.6 (31.6×) | 0.0316 | 501 | 0 |
+| jfk | CPU | Q8_0 | transcribe.cpp | 385.3 (28.5×) | — | 331.0 (33.2×) | 0.0301 | 554 | 0 |
+| jfk | CUDA | Q4_K_M | edgecpp | 505.8 (21.7×) | 98.5 (111.7×) | 30.1 (365.4×) | 0.0027 | 656 | 604 |
+| jfk | CUDA | Q4_K_M | transcribe.cpp | 513.7 (21.4×) | — | 28.3 (388.7×) | 0.0026 | 659 | 700 |
+| jfk | CUDA | Q8_0 | edgecpp | 488.0 (22.5×) | 129.2 (85.1×) | 30.7 (358.3×) | 0.0028 | 615 | 788 |
+| jfk | CUDA | Q8_0 | transcribe.cpp | 548.8 (20.0×) | — | 28.0 (392.9×) | 0.0025 | 677 | 884 |
+| dots | CUDA | Q4_K_M | edgecpp | 566.7 (62.3×) | 181.8 (194.3×) | 112.0 (315.5×) | 0.0032 | 641 | 620 |
+| dots | CUDA | Q4_K_M | transcribe.cpp | 593.0 (59.6×) | — | 102.8 (343.7×) | 0.0029 | 728 | 852 |
+| dots | CUDA | Q8_0 | edgecpp | 590.1 (59.9×) | 217.7 (162.3×) | 117.1 (301.7×) | 0.0033 | 619 | 804 |
+| dots | CUDA | Q8_0 | transcribe.cpp | 638.2 (55.4×) | — | 104.4 (338.4×) | 0.0030 | 688 | 1036 |
+
+On JFK, the first edgecpp CUDA call **before process teardown** took 365.6 ms
+(Q4) and 355.9 ms (Q8). On dots it took 425.2 and 449.5 ms. An initialized process
+can exceed 50× even with weight reload on both clips. Starting a new process for each
+clip, as llmui does, cleared 50× only on the longer sample. CPU Q4 had less cold
+latency on JFK than starting CUDA. No custom GPU kernels were needed.
+
+## Residency and retries
+
+50 consecutive JFK requests per mode, Q4_K_M. No transcript changes. For requests
+11–50 the post-request RSS was:
+
+| Mode | CPU | CUDA |
+|---|---:|---:|
+| Unload each time | 9.9–53.7 MiB | 613.9 MiB |
+| Persistent | 320.9 MiB | 611.5 MiB |
+
+The CPU allocator retained different amounts of heap between reloads. No sustained
+increase was observed. After explicit unload in the persistent run, RSS was 19.2 MiB
+CPU / 608.4 MiB CUDA. In separate timed eviction runs, NVML showed 590 → 276 MiB
+(Q4) and 774 → 276 MiB (Q8) after the 300 ms timer. The remaining driver context
+and library state cost real memory in a long-lived application. They disappear at
+process exit. Resetting the device inside an embedded library could invalidate other
+CUDA clients, so edgecpp does not do that. Mapped model pages can remain in the
+reclaimable Linux file cache after exit.
+
+In reference `--repeat 50` runs, CPU RSS sampled at 40%, 60%, 80% and 95% of the
+run was 373, 373, 343 and 373 MiB. CUDA RSS was 649 MiB at all four points with
+628–700 MiB VRAM. Both CLIs leave no process allocations after exit.
+
+Forcing a 32 GiB headroom threshold and hiding CUDA devices both produced the original
+JFK transcript from stdin on CPU. Forcing `ggml_gallocr_alloc_graph` to return false
+under GDB after GPU weights and KV allocation hit both CUDA buffer frees and backend
+destruction before the CPU retry returned the same transcript and exited normally.
+
+## Accuracy
+
+73 labeled clips from [LibriSpeech dummy clean validation](https://huggingface.co/datasets/hf-internal-testing/librispeech_asr_dummy),
+1,150 normalized reference words. CPU, four threads, English hint, clean, no timestamps.
+Lowercased, replaced curly apostrophes, expanded `Mr.`/`Mrs.` to `mister`/`missus`,
+removed punctuation except apostrophes and split on whitespace. WER uses the sum of
+word-level edit distances divided by the total reference word count.
+
+| Quant | edgecpp WER | transcribe.cpp WER | Identical raw transcripts |
+|---|---:|---:|---:|
+| Q4_K_M | 37 / 1150 (3.22%) | 38 / 1150 (3.30%) | 71 / 73 |
+| Q8_0 | 39 / 1150 (3.39%) | 38 / 1150 (3.30%) | 72 / 73 |
+
+Small English sanity sample, not the full LibriSpeech evaluation or a multilingual
+quality claim. No full-precision baseline was measured. On the timed clips, edgecpp
+text matched the corresponding reference for both quantizations and all timed backends.
+
+## Other targets
+
+- Linux Vulkan on the 4080 Super returned the correct Q4 JFK text. The initial
+  shader/pipeline startup was expensive: 20.49 s first call versus 54.2 ms warm.
+- Android NDK r27c, API 28, ARM64 CPU and Vulkan cross-builds passed. Stripped
+  runners were approximately 1.5 MiB CPU and 38 MiB Vulkan. No Android device was
+  attached; the Galaxy S25 CPU throughput target and GPU operation remain unverified.
+
+## Reproduce the timing runs
+
+Use the [build instructions](README.md) and pass a WAV from the reference samples:
+
+```sh
+build/edgecpp -m build/Q4_K_M.gguf -f jfk.wav --threads 8 --stats --repeat 8 --persistent
+build/cuda/edgecpp -m build/Q4_K_M.gguf -f jfk.wav --threads 8 --stats --repeat 8
+transcribe-cli -m build/Q4_K_M.gguf jfk.wav --threads 8 --backend cpu --style clean --timestamps none --repeat 8
+```
+
+Remove `--repeat` and `--persistent` and time the entire process for the cold result.
+Substitute `Q8_0`, `dots.wav` and the CUDA-enabled reference with `--backend cuda` as needed.

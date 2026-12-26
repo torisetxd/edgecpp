@@ -5,6 +5,8 @@ FastConformer graph, cached greedy decoder, GGUF loader and lifecycle are local.
 inference dependency is [ggml](https://github.com/ggml-org/ggml) for tensor kernels,
 backend allocation and activation lifetime planning. No transcribe.cpp or Python runtime.
 
+[Benchmark results and measurement details](BENCHMARKS.md)
+
 ## Linux
 
 ```sh
