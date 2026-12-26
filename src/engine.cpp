@@ -99,6 +99,10 @@ Engine::Engine(std::string path, Options options)
     : state(std::make_unique<State>(std::move(path), options)) {}
 Engine::~Engine() = default;
 
+void Engine::prefetch() const {
+    detail::prefetch_file(state->path);
+}
+
 void Engine::unload() {
     std::lock_guard lock(state->mutex);
     state->runtime.reset();

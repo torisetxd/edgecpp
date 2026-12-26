@@ -7,6 +7,8 @@
 #ifdef EDGE_VULKAN
 #include <ggml-vulkan.h>
 #endif
+#include <algorithm>
+#include <string_view>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -58,6 +60,17 @@ ggml_backend_t accelerator(size_t bytes, size_t reserve) {
     (void)fits;
     return nullptr;
 }
+}
+
+void prefetch_file(const std::string &path) {
+    Mapping file(path);
+    if (std::string_view(file.data, 4) != "GGUF") throw std::runtime_error("Expected a GGUF model file");
+    // Linux limits readahead per hint; request bounded ranges without pinning pages.
+    constexpr size_t step = 128u << 10;
+    for (size_t offset = 0; offset < file.size; offset += step) {
+        if (madvise(file.data + offset, std::min(step, file.size - offset), MADV_WILLNEED))
+            throw std::runtime_error("Model readahead request failed");
+    }
 }
 
 struct Runtime::Storage {

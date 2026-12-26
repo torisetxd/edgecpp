@@ -25,6 +25,7 @@ struct Runtime {
     void compute(ggml_cgraph *graph);
 };
 
+void prefetch_file(const std::string &path);
 void features(Runtime &, const float *, size_t, std::vector<float> &);
 std::vector<int32_t> prompt(Runtime &, const std::string &, const std::string &, int &);
 std::string text(Runtime &, const std::vector<int32_t> &);

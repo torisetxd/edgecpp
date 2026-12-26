@@ -27,6 +27,7 @@ public:
     Transcript transcribe(const float *mono_16khz, size_t samples,
                           const std::string &language = "auto",
                           const std::string &style = "clean");
+    void prefetch() const;
     void unload();
 
 private:

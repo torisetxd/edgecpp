@@ -74,7 +74,7 @@ int main(int argc, char **argv) try {
     edge::Options options;
     std::string path, file = "-", language = "auto", style = "clean";
     int repeat = 1;
-    bool stats = false;
+    bool stats = false, prefetch = false;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
         auto value = [&]() -> std::string {
@@ -92,14 +92,20 @@ int main(int argc, char **argv) try {
         else if (arg == "--headroom-mib") options.gpu_headroom = std::stoull(value()) << 20;
         else if (arg == "--repeat") repeat = std::stoi(value());
         else if (arg == "--stats") stats = true;
+        else if (arg == "--prefetch") prefetch = true;
         else if (arg == "-h" || arg == "--help") {
-            std::cout << "edgecpp -m MODEL [-f WAV|-] [-l auto|CODE] [--transcript-mode clean|verbatim]\n"
+            std::cout << "edgecpp -m MODEL --prefetch\n"
+                         "edgecpp -m MODEL [-f WAV|-] [-l auto|CODE] [--transcript-mode clean|verbatim]\n"
                          "        [-ng] [--threads N] [--headroom-mib N] [--repeat N] [--stats]\n"
                          "        [--persistent | --keep-ms N]\n";
             return 0;
         } else throw std::invalid_argument("Unknown option: " + arg);
     }
     if (path.empty() || repeat < 1) throw std::invalid_argument("Expected -m MODEL and positive repeat count");
+    if (prefetch) {
+        edge::Engine(path).prefetch();
+        return 0;
+    }
     std::ifstream input;
     if (file != "-") {
         input.open(file, std::ios::binary);

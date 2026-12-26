@@ -36,6 +36,19 @@ Builds fetch a hash-pinned ggml archive. For offline builds pass
 `ggml` CMake target. Native Linux builds optimize for the build CPU; use
 `-DGGML_NATIVE=OFF` and select the GGML ISA flags for a different deployment CPU.
 
+### Linux file cache
+
+Unloading unmaps the file and releases backend allocations. Clean file pages normally
+stay in the kernel page cache, shared across processes and reclaimable under memory
+pressure. No extra model copy or `mlock` is needed. The GPU uploader’s `MADV_DONTNEED`
+releases mapping residency, not the underlying file cache.
+
+To hint that a model will be used soon, call `Engine::prefetch()` or run
+`build/edgecpp -m build/Q4_K_M.gguf --prefetch`. This submits `MADV_WILLNEED` for
+the file and unmaps it, without initializing a backend or waiting for inference.
+It is a hint, not a guarantee of residency. Check with `fincore build/*.gguf`.
+Prefetch does not avoid CUDA initialization or the host-to-device transfer.
+
 ### RTX 4080 Super
 
 ```sh
